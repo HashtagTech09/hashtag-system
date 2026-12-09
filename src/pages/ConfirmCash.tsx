@@ -8,22 +8,10 @@ import { CheckCircle, XCircle, Loader2 } from "lucide-react";
 import hashtagLogo from "@/assets/hashtag-pink.png";
 import type { ReceiptData } from "@/lib/receiptTemplate";
 import { fetchConfirmedReceiptData } from "@/lib/receiptData";
+import { getFunctionErrorMessage } from "@/lib/functionErrors";
 import ReceiptConfirmation, { ConfirmationLoading } from "@/components/register/ReceiptConfirmation";
 
 const EXPIRED_MESSAGE = "This confirmation link has expired. Please create a new cash request.";
-
-const getFunctionErrorMessage = async (functionErr: any) => {
-  const context = functionErr?.context;
-  if (context && typeof context.json === "function") {
-    try {
-      const body = await context.json();
-      if (body?.error) return body.error;
-    } catch (_) {
-      // Fall through to the generic function error message.
-    }
-  }
-  return functionErr?.message || "Could not confirm cash payment";
-};
 
 const ConfirmCashPage = () => {
   const [searchParams] = useSearchParams();
@@ -37,7 +25,7 @@ const ConfirmCashPage = () => {
   const [staffName, setStaffName] = useState("");
   const [batchNames, setBatchNames] = useState<string[]>([]);
   const [receiptData, setReceiptData] = useState<ReceiptData | null>(null);
-  const isDropInRequest = Boolean((request?.enrollment_data as any)?.drop_in);
+  const isDropInRequest = Boolean(request?.is_drop_in);
   const itemLabel = isDropInRequest ? "Session" : "Batches";
   const actionNoun = isDropInRequest ? "book the drop-in" : "enroll the student";
 
@@ -45,14 +33,14 @@ const ConfirmCashPage = () => {
     if (!token) { setError("Invalid link — no token provided."); setLoading(false); return; }
 
     const fetchRequest = async () => {
-      const { data, error: fetchErr } = await supabase
-        .from("cash_payment_requests")
-        .select("*")
-        .eq("token", token)
-        .single();
+      // Read through the edge function (by the secret token); the table is closed to the anon key.
+      const { data: preview, error: fetchErr } = await supabase.functions.invoke("confirm-cash-payment", {
+        body: { token, preview: true },
+      });
+      const data = preview?.request;
 
       if (fetchErr || !data) {
-        setError("Cash payment request not found or invalid link.");
+        setError(fetchErr ? await getFunctionErrorMessage(fetchErr, "Cash payment request not found or invalid link.") : "Cash payment request not found or invalid link.");
         setLoading(false);
         return;
       }
@@ -96,16 +84,9 @@ const ConfirmCashPage = () => {
 
       setRequest(data);
 
-      // Fetch student name, staff name, batch names
-      const [studentRes, staffRes, batchRes] = await Promise.all([
-        supabase.from("students").select("name").eq("id", data.student_id).single(),
-        supabase.from("users").select("name").eq("id", data.staff_user_id).single(),
-        supabase.from("batches").select("id, name").in("id", data.batch_ids as number[]),
-      ]);
-
-      setStudentName(studentRes.data?.name || "Unknown");
-      setStaffName(staffRes.data?.name || "Unknown");
-      setBatchNames(batchRes.data?.map((b: any) => b.name) || []);
+      setStudentName(preview.student_name || "Unknown");
+      setStaffName(preview.staff_name || "Unknown");
+      setBatchNames(preview.batch_names || []);
       setLoading(false);
     };
 
@@ -144,7 +125,7 @@ const ConfirmCashPage = () => {
         body: { token },
       });
       if (functionErr || data?.error) {
-        throw new Error(data?.error || await getFunctionErrorMessage(functionErr));
+        throw new Error(data?.error || await getFunctionErrorMessage(functionErr, "Could not confirm cash payment"));
       }
       setConfirmed(true);
       if (data?.payment_id) {

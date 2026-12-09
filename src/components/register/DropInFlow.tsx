@@ -19,6 +19,7 @@ import { needsAccountSetup, type AccountOwnerType } from "@/lib/accountOwner";
 import StudioSelection from "./StudioSelection";
 import { DEFAULT_DROP_IN_TOTAL, DEFAULT_LONG_DROP_IN_TOTAL, getDropInPricingForSession } from "@/lib/dropInPricing";
 import { initiateRazorpayPayment } from "@/lib/razorpayUtils";
+import { requestCashApproval } from "@/lib/cashRequest";
 import { fetchConfirmedReceiptData } from "@/lib/receiptData";
 import ReceiptConfirmation, { ConfirmationLoading } from "./ReceiptConfirmation";
 
@@ -30,7 +31,6 @@ type StudentRow = Database["public"]["Tables"]["students"]["Row"] & {
 type BatchSessionRow = Database["public"]["Tables"]["batch_sessions"]["Row"] & {
   batch_label?: string | null;
 };
-type CashRecipient = Pick<UserRow, "id" | "name" | "email">;
 
 export default function DropInFlow() {
   const [step, setStep] = useState<Step>("studio");
@@ -130,41 +130,6 @@ export default function DropInFlow() {
     }
   };
 
-  const getCashApprovalRecipients = async (batchId: number): Promise<CashRecipient[]> => {
-    const { data: batchRows } = await supabase
-      .from("batches")
-      .select("id, instructor_id, instructor_2_id, studios(dreamcatcher_id, wingperson_id)")
-      .eq("id", batchId);
-
-    const recipientIds = new Set<number>();
-    (batchRows || []).forEach((batch: any) => {
-      [batch.instructor_id, batch.instructor_2_id, batch.studios?.dreamcatcher_id, batch.studios?.wingperson_id]
-        .filter(Boolean)
-        .forEach((id: number) => recipientIds.add(id));
-    });
-
-    if (recipientIds.size === 0) {
-      const { data: managerRoles } = await supabase
-        .from("user_roles")
-        .select("user_id, roles!inner(name)")
-        .eq("organization_id", 1)
-        .eq("roles.name", "manager");
-      (managerRoles || []).forEach((row: any) => recipientIds.add(row.user_id));
-    }
-
-    if (recipientIds.size === 0) return [];
-    const { data: users } = await supabase
-      .from("users")
-      .select("id, name, email")
-      .in("id", Array.from(recipientIds));
-
-    const byEmail = new Map<string, CashRecipient>();
-    (users || []).forEach((recipient) => {
-      if (recipient.email) byEmail.set(recipient.email.toLowerCase(), recipient);
-    });
-    return Array.from(byEmail.values());
-  };
-
   const handleDropIn = async () => {
     if (!student || !selectedSession) return;
     setSubmitting(true);
@@ -231,22 +196,14 @@ export default function DropInFlow() {
         return;
       }
 
-      const cashRecipients = await getCashApprovalRecipients(selectedSession.batch_id);
-      if (cashRecipients.length === 0) {
-        toast.error("No manager or instructor email is assigned to this batch. Please contact support.");
-        return;
-      }
-
-      const expiresAt = new Date(Date.now() + 10 * 60 * 1000).toISOString();
-      const primaryApprover = cashRecipients[0];
-      const { data: cashReq, error: cashErr } = await supabase.from("cash_payment_requests").insert({
-        organization_id: 1,
-        student_id: student.id,
-        staff_user_id: primaryApprover.id,
-        amount: baseAmount,
-        gst,
-        final_amount: inclusiveTotal,
-        enrollment_data: {
+      // Server prices the drop-in, picks the approvers and emails them (Phase 0).
+      const cashApproval = await requestCashApproval({
+        studentId: student.id,
+        batchIds: [selectedSession.batch_id],
+        total: inclusiveTotal,
+        itemLabel: sessionLabel,
+        date: simulatedToday,
+        enrollmentData: {
           business_date: simulatedToday,
           date: simulatedToday,
           drop_in: {
@@ -257,27 +214,9 @@ export default function DropInFlow() {
             business_date: simulatedToday,
             date: simulatedToday,
           },
-        } as unknown as Json,
-        batch_ids: [selectedSession.batch_id] as unknown as Json,
-        expires_at: expiresAt,
-        recipient_user_ids: cashRecipients.map((r) => r.id) as unknown as Json,
-      }).select().single();
-      if (cashErr) throw cashErr;
-
-      const confirmUrl = `${window.location.origin}/confirm-cash?token=${cashReq.token}`;
-      const { data: emailData, error: emailErr } = await supabase.functions.invoke("send-cash-confirmation", {
-        body: {
-          recipients: cashRecipients.map((r) => ({ email: r.email, name: r.name })),
-          student_name: student.name,
-          amount: inclusiveTotal.toLocaleString("en-IN"),
-          confirmation_url: confirmUrl,
-          expires_in_minutes: 10,
-          batch_names: sessionLabel,
         },
       });
-      if (emailErr) throw emailErr;
-
-      setTestConfirmationUrl(emailData?.test_mode ? confirmUrl : null);
+      setTestConfirmationUrl(cashApproval.testMode ? cashApproval.confirmUrl : null);
       toast.success("Cash approval request sent. Drop-in will be booked after manager/instructor approval.");
       setStep("waiting");
     } catch (error) {
