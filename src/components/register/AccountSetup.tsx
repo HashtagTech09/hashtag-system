@@ -5,6 +5,7 @@ import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { RadioGroup, RadioGroupItem } from "@/components/ui/radio-group";
 import { supabase } from "@/integrations/supabase/client";
+import { withParentToken } from "@/lib/parentSession";
 import type { Database } from "@/integrations/supabase/types";
 import { Check } from "lucide-react";
 import { toast } from "sonner";
@@ -104,7 +105,7 @@ export default function AccountSetup({ user, students, onComplete }: AccountSetu
     setSaving(true);
     try {
       const { data, error } = await supabase.functions.invoke("complete-account-setup", {
-        body: {
+        body: withParentToken({
           user_id: user.id,
           organization_id: user.organization_id,
           phone: user.phone,
@@ -112,7 +113,7 @@ export default function AccountSetup({ user, students, onComplete }: AccountSetu
           email: email.trim() || null,
           account_owner_type: ownerType,
           students: validDrafts,
-        },
+        }),
       });
       if (error) throw error;
       if (!data?.success) throw new Error(data?.error || "Could not save account setup");

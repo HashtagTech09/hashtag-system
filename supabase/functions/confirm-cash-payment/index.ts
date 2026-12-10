@@ -1,4 +1,5 @@
 import { createClient } from "https://esm.sh/@supabase/supabase-js@2";
+import { cashRequestPreview } from "../_shared/cashRequest.ts";
 
 const corsHeaders = {
   "Access-Control-Allow-Origin": "*",
@@ -153,7 +154,7 @@ Deno.serve(async (req) => {
   let claimedRequest: any = null;
 
   try {
-    const { token } = await req.json().catch(() => ({}));
+    const { token, preview } = await req.json().catch(() => ({}));
     if (!token) return json({ error: "Missing confirmation token" }, 400);
 
     const supabaseUrl = Deno.env.get("SUPABASE_URL");
@@ -163,6 +164,12 @@ Deno.serve(async (req) => {
     }
 
     const supabase = createClient(supabaseUrl, supabaseKey);
+
+    // /confirm-cash reads the request here (by its secret token) instead of with the anon key.
+    if (preview === true) {
+      const shown = await cashRequestPreview(supabase, String(token));
+      return json(shown.body, shown.status);
+    }
 
     const { data: request, error: requestErr } = await supabase
       .from("cash_payment_requests")

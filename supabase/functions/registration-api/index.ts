@@ -1,4 +1,8 @@
 import { createClient } from "https://esm.sh/@supabase/supabase-js@2";
+import { issueOtp, verifyOtpAndIssueSession } from "../_shared/otpStore.ts";
+import { authorizeStudentAccess, getParentSession, getStaffCaller } from "../_shared/access.ts";
+import { publicStudent, publicUser } from "../_shared/parentLookup.ts";
+import { normalizePhone10 } from "../_shared/otp.ts";
 
 const corsHeaders = {
   "Access-Control-Allow-Origin": "*",
@@ -383,68 +387,66 @@ Deno.serve(async (req) => {
     }
 
     // ── SEND-OTP ─────────────────────────────────────────────────
+    // Phase 0 gap 3: hashed OTP; echoed only in test mode for OTP_TEST_PHONES.
     if (action === "send-otp") {
-      const phone = payload?.phone;
-      if (!phone || phone.length < 10) return json({ error: "Valid phone required" }, 400);
-
-      const otp = String(Math.floor(100000 + Math.random() * 900000));
-      const expiresAt = new Date(Date.now() + 5 * 60 * 1000).toISOString();
-      await supabase.from("whatsapp_otp").insert({ phone, otp, expires_at: expiresAt });
-
-      const { data: testSetting } = await supabase.from("system_settings").select("value").eq("organization_id", orgId).eq("key", "test_mode").single();
-      if (testSetting?.value === "true") {
-        await supabase.from("notification_log").insert({ organization_id: orgId, channel: "whatsapp", recipient: phone, template_name: "otp", payload: { otp }, status: "test_logged" });
-        return json({ success: true, test_mode: true, test_otp: otp });
-      }
-
-      const interaktKey = Deno.env.get("INTERAKT_API_KEY");
-      if (!interaktKey) return json({ error: "INTERAKT_API_KEY not configured" }, 500);
-
-      const phoneNum = phone.startsWith("91") ? phone.replace(/^91/, "") : phone;
-      const res = await fetch("https://api.interakt.ai/v1/public/message/", {
-        method: "POST",
-        headers: { Authorization: `Basic ${interaktKey}`, "Content-Type": "application/json" },
-        body: JSON.stringify({ countryCode: "+91", phoneNumber: phoneNum, callbackData: "otp", type: "Template", template: { name: "login_otp", languageCode: "en", bodyValues: [otp] } }),
+      const { data: testSetting } = await supabase.from("system_settings").select("value").eq("organization_id", orgId).eq("key", "test_mode").maybeSingle();
+      const result = await issueOtp(supabase, payload?.phone, {
+        orgId,
+        testMode: testSetting?.value === "true",
+        env: (n) => Deno.env.get(n),
+        send: async (phone10, otp) => {
+          const interaktKey = Deno.env.get("INTERAKT_API_KEY");
+          if (!interaktKey) return { ok: false, error: "INTERAKT_API_KEY not configured" };
+          const res = await fetch("https://api.interakt.ai/v1/public/message/", {
+            method: "POST",
+            headers: { Authorization: `Basic ${interaktKey}`, "Content-Type": "application/json" },
+            body: JSON.stringify({ countryCode: "+91", phoneNumber: phone10, callbackData: "otp", type: "Template", template: { name: "login_otp", languageCode: "en", bodyValues: [otp] } }),
+          });
+          const body = await res.text();
+          return res.ok ? { ok: true } : { ok: false, error: body };
+        },
       });
-      const resBody = await res.text();
-      await supabase.from("notification_log").insert({ organization_id: orgId, channel: "whatsapp", recipient: phone, template_name: "otp", payload: { otp: "***" }, status: res.ok ? "sent" : "failed", error_message: res.ok ? null : resBody });
-      if (!res.ok) return json({ success: false, error: "Failed to send OTP" });
-      return json({ success: true });
+      if (!result.success) return json({ success: false, error: result.error }, result.status ?? 200);
+      return json(result);
     }
 
     // ── VERIFY-OTP ───────────────────────────────────────────────
     if (action === "verify-otp") {
       const { phone, otp } = payload || {};
       if (!phone || !otp) return json({ error: "phone and otp required" }, 400);
+      const verified = await verifyOtpAndIssueSession(supabase, phone, otp, (n) => Deno.env.get(n));
+      if (!verified.success) return json({ success: false, error: verified.error });
 
-      const { data: otpRecords } = await supabase.from("whatsapp_otp").select("*").eq("phone", phone).eq("otp", otp).eq("verified", false).order("created_at", { ascending: false }).limit(1);
-      if (!otpRecords?.length) return json({ success: false, error: "Invalid OTP" });
-      const record = otpRecords[0];
-      if (new Date(record.expires_at) < new Date()) return json({ success: false, error: "OTP expired" });
-      await supabase.from("whatsapp_otp").update({ verified: true }).eq("id", record.id);
-
-      // Look up existing student
-      const { data: users } = await supabase.from("users").select("id").eq("organization_id", orgId).ilike("phone", `%${phone.slice(-10)}`);
+      const { data: users } = await supabase.from("users").select("id").eq("organization_id", orgId).ilike("phone", `%${verified.phone}`);
       let student = null;
       let user = null;
       if (users?.length) {
         const { data: students } = await supabase.from("students").select("*, users(*)").eq("user_id", users[0].id);
-        if (students?.length) { student = students[0]; user = students[0].users; }
+        if (students?.length) { student = publicStudent(students[0]); user = publicUser(students[0].users); }
       }
-      return json({ success: true, student, user });
+      return json({ success: true, student, user, parent_token: verified.parent_token });
     }
 
     // ── CREATE-STUDENT ───────────────────────────────────────────
     if (action === "create-student") {
-      const { phone, name } = payload || {};
+      const { name } = payload || {};
+      let { phone } = payload || {};
       if (!name?.trim()) return json({ error: "Name required" }, 400);
-      if (!phone) return json({ error: "Phone required" }, 400);
+      // Gap 3: a verified OTP session (or staff) is required; a parent can only create on their own phone.
+      const session = await getParentSession(payload?.parent_token, (n) => Deno.env.get(n));
+      if (session) {
+        phone = session.phone;
+      } else if (!(await getStaffCaller(supabase, req))) {
+        return json({ error: "Verify your phone with the WhatsApp OTP first" }, 401);
+      }
+      phone = normalizePhone10(phone);
+      if (phone.length !== 10) return json({ error: "Phone required" }, 400);
 
       // Check existing
       const { data: existing } = await supabase.from("users").select("id").eq("organization_id", orgId).ilike("phone", `%${phone.slice(-10)}`);
       if (existing?.length) {
         const { data: students } = await supabase.from("students").select("*, users(*)").eq("user_id", existing[0].id);
-        if (students?.length) return json({ student: students[0], user: students[0].users, existing: true });
+        if (students?.length) return json({ student: publicStudent(students[0]), user: publicUser(students[0].users), existing: true });
       }
 
       const { data: newUser, error: ue } = await supabase.from("users").insert({ organization_id: orgId, name: name.trim(), phone }).select().single();
@@ -500,6 +502,8 @@ Deno.serve(async (req) => {
     if (action === "enroll") {
       const { student_id, batch_ids, plan_id, payment_mode } = payload || {};
       if (!student_id || !batch_ids?.length || !plan_id) return json({ error: "student_id, batch_ids, plan_id required" }, 400);
+      const access = await authorizeStudentAccess(supabase, req, payload?.parent_token, Number(student_id), (n) => Deno.env.get(n));
+      if (!access.ok) return json({ error: access.error }, access.status);
 
       const [cycleRes, planRes, batchRes] = await Promise.all([
         supabase.from("plan_cycles").select("*").eq("organization_id", orgId).order("start_date"),

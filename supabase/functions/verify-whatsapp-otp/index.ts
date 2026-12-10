@@ -1,47 +1,34 @@
 import { createClient } from "https://esm.sh/@supabase/supabase-js@2";
+import { verifyOtpAndIssueSession } from "../_shared/otpStore.ts";
+import { lookupAccountByPhone } from "../_shared/parentLookup.ts";
 
 const corsHeaders = {
   "Access-Control-Allow-Origin": "*",
   "Access-Control-Allow-Headers": "authorization, x-client-info, apikey, content-type",
 };
 
+const json = (data: unknown, status = 200) =>
+  new Response(JSON.stringify(data), { status, headers: { ...corsHeaders, "Content-Type": "application/json" } });
+
 Deno.serve(async (req) => {
-  if (req.method === "OPTIONS") {
-    return new Response(null, { headers: corsHeaders });
-  }
+  if (req.method === "OPTIONS") return new Response(null, { headers: corsHeaders });
 
   try {
     const { phone, otp } = await req.json();
-    if (!phone || !otp) {
-      return new Response(JSON.stringify({ error: "phone and otp required" }), { status: 400, headers: { ...corsHeaders, "Content-Type": "application/json" } });
-    }
+    if (!phone || !otp) return json({ error: "phone and otp required" }, 400);
 
-    const supabaseUrl = Deno.env.get("SUPABASE_URL")!;
-    const supabaseKey = Deno.env.get("SUPABASE_SERVICE_ROLE_KEY")!;
-    const supabase = createClient(supabaseUrl, supabaseKey);
+    const supabase = createClient(Deno.env.get("SUPABASE_URL")!, Deno.env.get("SUPABASE_SERVICE_ROLE_KEY")!);
+    const verified = await verifyOtpAndIssueSession(supabase, phone, otp, (n) => Deno.env.get(n));
+    if (!verified.success) return json({ success: false, error: verified.error });
 
-    const { data: otpRecords } = await supabase
-      .from("whatsapp_otp")
-      .select("*")
-      .eq("phone", phone)
-      .eq("otp", otp)
-      .eq("verified", false)
-      .order("created_at", { ascending: false })
-      .limit(1);
+    // The account lookup used to run in the browser with the anon key. It now runs here,
+    // after the OTP is verified, for this phone only.
+    const { data: orgSetting } = await supabase
+      .from("system_settings").select("value").eq("key", "default_organization_id").limit(1).maybeSingle();
+    const account = await lookupAccountByPhone(supabase, Number(orgSetting?.value ?? 1), verified.phone);
 
-    if (!otpRecords || otpRecords.length === 0) {
-      return new Response(JSON.stringify({ success: false, error: "Invalid OTP" }), { headers: { ...corsHeaders, "Content-Type": "application/json" } });
-    }
-
-    const record = otpRecords[0];
-    if (new Date(record.expires_at) < new Date()) {
-      return new Response(JSON.stringify({ success: false, error: "OTP expired" }), { headers: { ...corsHeaders, "Content-Type": "application/json" } });
-    }
-
-    await supabase.from("whatsapp_otp").update({ verified: true }).eq("id", record.id);
-
-    return new Response(JSON.stringify({ success: true }), { headers: { ...corsHeaders, "Content-Type": "application/json" } });
+    return json({ success: true, phone: verified.phone, parent_token: verified.parent_token, account });
   } catch (err) {
-    return new Response(JSON.stringify({ error: err.message }), { status: 500, headers: { ...corsHeaders, "Content-Type": "application/json" } });
+    return json({ error: (err as Error).message }, 500);
   }
 });

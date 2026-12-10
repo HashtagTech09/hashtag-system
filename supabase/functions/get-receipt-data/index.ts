@@ -1,4 +1,5 @@
 import { createClient } from "https://esm.sh/@supabase/supabase-js@2";
+import { receiptPrecheck, receiptProofMatches } from "../_shared/receiptProof.ts";
 
 const corsHeaders = {
   "Access-Control-Allow-Origin": "*",
@@ -83,31 +84,22 @@ Deno.serve(async (req) => {
       .single();
 
     if (paymentErr || !payment) return json({ error: "Payment not found" }, 404);
-    if (student_id && Number(student_id) !== Number(payment.student_id)) return json({ error: "Receipt does not match this student" }, 403);
-    if (payment.status !== "success") return json({ error: "Receipt is available only after payment is confirmed" }, 409);
+    const proof = { student_id, gateway_payment_id, order_id, cash_token };
+    const pre = receiptPrecheck(payment, proof);
+    if (!pre.ok) return json({ error: pre.error }, pre.status);
 
-    const razorpayProofMatches = Boolean(
-      (gateway_payment_id && payment.gateway_payment_id === gateway_payment_id)
-      || (order_id && payment.gateway_order_id === order_id)
-    );
-    let cashProofMatches = false;
-    if (cash_token && payment.payment_mode === "cash") {
-      const { data: cashRequest } = await supabase
+    let cashRequest = null;
+    if (typeof cash_token === "string" && cash_token && payment.payment_mode === "cash") {
+      const { data } = await supabase
         .from("cash_payment_requests")
         .select("student_id, amount, gst, final_amount, status")
         .eq("token", cash_token)
         .eq("status", "confirmed")
         .maybeSingle();
-      cashProofMatches = Boolean(
-        cashRequest
-        && Number(cashRequest.student_id) === Number(payment.student_id)
-        && Number(cashRequest.amount) === Number(payment.amount)
-        && Number(cashRequest.gst) === Number(payment.gst)
-        && Number(cashRequest.final_amount) === Number(payment.final_amount)
-      );
+      cashRequest = data;
     }
 
-    if (!razorpayProofMatches && !cashProofMatches) {
+    if (!receiptProofMatches(payment, proof, cashRequest)) {
       return json({ error: "Receipt proof is missing or invalid" }, 403);
     }
 

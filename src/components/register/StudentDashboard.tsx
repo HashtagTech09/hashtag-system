@@ -11,6 +11,7 @@ import type { PlanCycle, SubPlan, AddBatchBreakdown } from "@/lib/enrollmentUtil
 import { allocateCyclesForPlan } from "@/lib/cycleUtils";
 import FeeBreakdownDisplay from "./FeeBreakdown";
 import { initiateRazorpayPayment } from "@/lib/razorpayUtils";
+import { requestCashApproval } from "@/lib/cashRequest";
 import { sortBatchesByHierarchy, computePaymentAllocations, allocateCollectedAmount } from "@/lib/styleHierarchy";
 import { MapPin, ChevronRight, ShoppingCart, X, Check, ArrowLeft, Trash2, Lock } from "lucide-react";
 import { useSimulatedToday } from "@/contexts/TestDateContext";
@@ -22,7 +23,6 @@ import { buildDropInAdjustmentPayload, findEligibleDropInForRegistration, getDro
 import ReceiptConfirmation, { ConfirmationLoading } from "./ReceiptConfirmation";
 
 type UserRow = Database["public"]["Tables"]["users"]["Row"];
-type CashRecipient = Pick<UserRow, "id" | "name" | "email">;
 
 /** Format "2026-07-31" → "31 Jul'26" */
 function formatDate(dateStr: string): string {
@@ -267,43 +267,7 @@ export default function StudentDashboard({ student, user, onDone, simulatedToday
     );
   };
 
-  const getCashApprovalRecipients = async (batchIds: number[]): Promise<CashRecipient[]> => {
-    if (batchIds.length === 0) return [];
-
-    const { data: batchRows } = await supabase
-      .from("batches")
-      .select("id, instructor_id, instructor_2_id, studios(dreamcatcher_id, wingperson_id)")
-      .in("id", batchIds);
-
-    const recipientIds = new Set<number>();
-    (batchRows || []).forEach((batch: any) => {
-      [batch.instructor_id, batch.instructor_2_id, batch.studios?.dreamcatcher_id, batch.studios?.wingperson_id]
-        .filter(Boolean)
-        .forEach((id: number) => recipientIds.add(id));
-    });
-
-    if (recipientIds.size === 0) {
-      const { data: managerRoles } = await supabase
-        .from("user_roles")
-        .select("user_id, roles!inner(name)")
-        .eq("organization_id", 1)
-        .eq("roles.name", "manager");
-      (managerRoles || []).forEach((row: any) => recipientIds.add(row.user_id));
-    }
-
-    if (recipientIds.size === 0) return [];
-    const { data: users } = await supabase
-      .from("users")
-      .select("id, name, email")
-      .in("id", Array.from(recipientIds));
-
-    const byEmail = new Map<string, CashRecipient>();
-    (users || []).forEach((recipient) => {
-      if (recipient.email) byEmail.set(recipient.email.toLowerCase(), recipient);
-    });
-    return Array.from(byEmail.values());
-  };
-
+  // Server prices the order, picks the approvers and emails them (Phase 0).
   const createCashApprovalRequest = async (params: {
     batchIds: number[];
     amount: number;
@@ -311,42 +275,16 @@ export default function StudentDashboard({ student, user, onDone, simulatedToday
     total: number;
     enrollmentData: Json;
   }) => {
-    const cashRecipients = await getCashApprovalRecipients(params.batchIds);
-    if (cashRecipients.length === 0) {
-      throw new Error("No manager or instructor email is assigned to this batch.");
-    }
-
-    const expiresAt = new Date(Date.now() + 10 * 60 * 1000).toISOString();
-    const primaryApprover = cashRecipients[0];
-    const { data: cashReq, error: cashErr } = await supabase.from("cash_payment_requests").insert({
-      organization_id: 1,
-      student_id: student.id,
-      staff_user_id: primaryApprover.id,
-      amount: params.amount,
-      gst: params.gst,
-      final_amount: params.total,
-      enrollment_data: params.enrollmentData,
-      batch_ids: params.batchIds as unknown as Json,
-      expires_at: expiresAt,
-      recipient_user_ids: cashRecipients.map((r) => r.id) as unknown as Json,
-    }).select().single();
-    if (cashErr) throw cashErr;
-
     const batchNames = params.batchIds.map(id => batches.find(b => b.id === id)?.name).filter(Boolean).join(", ");
-    const confirmUrl = `${window.location.origin}/confirm-cash?token=${cashReq.token}`;
-    const { data: emailData, error: emailErr } = await supabase.functions.invoke("send-cash-confirmation", {
-      body: {
-        recipients: cashRecipients.map((r) => ({ email: r.email, name: r.name })),
-        student_name: student.name,
-        amount: params.total.toLocaleString("en-IN"),
-        confirmation_url: confirmUrl,
-        expires_in_minutes: 10,
-        batch_names: batchNames,
-      },
+    const result = await requestCashApproval({
+      studentId: student.id,
+      batchIds: params.batchIds,
+      enrollmentData: params.enrollmentData,
+      total: params.total,
+      itemLabel: batchNames,
+      date: simulatedToday,
     });
-    if (emailErr) throw emailErr;
-
-    return { cashReq, confirmUrl, testMode: Boolean(emailData?.test_mode) };
+    return { confirmUrl: result.confirmUrl, testMode: result.testMode };
   };
 
   const breakdown = selectedBatchIds.length > 0 && assignment ? computeFeeBreakdown({

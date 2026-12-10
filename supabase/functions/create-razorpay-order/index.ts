@@ -1,4 +1,6 @@
 import { createClient } from "https://esm.sh/@supabase/supabase-js@2";
+import { authorizeStudentAccess } from "../_shared/access.ts";
+import { priceOrderFromDb } from "../_shared/orderPricing.ts";
 
 const corsHeaders = {
   "Access-Control-Allow-Origin": "*",
@@ -125,6 +127,7 @@ Deno.serve(async (req) => {
       batch_names,
       plan_name,
       date,
+      parent_token,
     } = body;
     const orderType = enrollment_data?.drop_in ? "drop_in" : "registration";
 
@@ -138,10 +141,46 @@ Deno.serve(async (req) => {
     const supabaseUrl = Deno.env.get("SUPABASE_URL")!;
     const supabaseKey = Deno.env.get("SUPABASE_SERVICE_ROLE_KEY")!;
     const supabase = createClient(supabaseUrl, supabaseKey);
-    const orgId = organization_id || await getDefaultOrgId(supabase);
+    // Gap 3: only a verified parent (OTP session for this student's phone) or signed-in staff
+    // may create an order for a student.
+    const access = await authorizeStudentAccess(supabase, req, parent_token, Number(student_id), (n) => Deno.env.get(n));
+    if (!access.ok) {
+      return new Response(JSON.stringify({ error: access.error }), {
+        status: access.status,
+        headers: { ...corsHeaders, "Content-Type": "application/json" },
+      });
+    }
+
+    const orgId = await getDefaultOrgId(supabase);
     const isTestMode = await getIsTestMode(supabase, orgId);
     const businessDate = normalizeBusinessDate(date) || getEnrollmentBusinessDate(enrollment_data);
     await assertPromotionAccess(supabase, Number(student_id), batch_ids.map(Number));
+
+    // Gap 2: the server prices the order from database facts. The browser's figure is only
+    // accepted when it is at least the server price; the server price is stored and later
+    // compared with what Razorpay actually captured.
+    const priced = await priceOrderFromDb(supabase, {
+      studentId: Number(student_id),
+      orgId,
+      batchIds: batch_ids.map(Number),
+      enrollmentData: enrollment_data,
+      clientDate: businessDate,
+      testMode: isTestMode,
+    });
+    if (!priced.ok) {
+      return new Response(JSON.stringify({ error: priced.error }), {
+        status: priced.status,
+        headers: { ...corsHeaders, "Content-Type": "application/json" },
+      });
+    }
+    const clientTotal = Math.round(Number(final_amount) || 0);
+    if (clientTotal < priced.total) {
+      return new Response(JSON.stringify({
+        error: `The fee is Rs ${priced.total}. Please refresh the page and try again.`,
+        expected_amount: priced.total,
+      }), { status: 409, headers: { ...corsHeaders, "Content-Type": "application/json" } });
+    }
+    const chargeTotal = clientTotal;
 
     // Look up studio code from first batch
     const { data: batch } = await supabase
@@ -174,10 +213,11 @@ Deno.serve(async (req) => {
     // Create pending payment
     const { data: payment, error: payErr } = await supabase.from("payments").insert({
       organization_id: orgId,
-      student_id,
-      amount: amount || 0,
-      gst: gst || 0,
-      final_amount,
+      student_id: Number(student_id),
+      amount: chargeTotal === priced.total ? priced.subtotal : (Number(amount) || priced.subtotal),
+      gst: chargeTotal === priced.total ? priced.gst : (Number(gst) || priced.gst),
+      final_amount: chargeTotal,
+      expected_amount: priced.total,
       payment_mode: "razorpay",
       status: "pending",
       rzp_account: isTestMode ? "test" : account,
@@ -189,13 +229,13 @@ Deno.serve(async (req) => {
     // Create pending enrollment
     const { error: pendErr } = await supabase.from("pending_enrollments").insert({
       payment_id: payment.id,
-      enrollment_data,
+      enrollment_data: priced.enrollmentData,
       status: "pending",
     });
     if (pendErr) throw pendErr;
 
     // Create Razorpay order
-    const amountPaise = Math.round(final_amount * 100);
+    const amountPaise = Math.round(chargeTotal * 100);
     const rzpRes = await fetch("https://api.razorpay.com/v1/orders", {
       method: "POST",
       headers: {

@@ -1,4 +1,5 @@
 import { createClient } from "https://esm.sh/@supabase/supabase-js@2";
+import { getParentSession } from "../_shared/access.ts";
 
 const corsHeaders = {
   "Access-Control-Allow-Origin": "*",
@@ -37,7 +38,9 @@ Deno.serve(async (req) => {
       email,
       account_owner_type,
       students,
+      parent_token,
     } = body as {
+      parent_token?: string;
       user_id?: number;
       organization_id?: number;
       phone?: string;
@@ -78,7 +81,11 @@ Deno.serve(async (req) => {
     if (userLookupError || !user) return json({ success: false, error: "Account not found" });
     if (normalizePhone(user.phone) !== cleanPhone) return json({ success: false, error: "Phone does not match this account" });
 
-    const { data: otpRecords, error: otpError } = await supabase
+    // A parent session token for this phone (issued by verify-whatsapp-otp) is enough.
+    // Otherwise fall back to the old check: a verified OTP row that has not expired yet.
+    const session = await getParentSession(parent_token, (n) => Deno.env.get(n));
+    const sessionMatches = Boolean(session && session.phone === cleanPhone);
+    const { data: otpRecords, error: otpError } = sessionMatches ? { data: [{ id: 0 }], error: null } : await supabase
       .from("whatsapp_otp")
       .select("id")
       .eq("phone", cleanPhone)
@@ -110,13 +117,17 @@ Deno.serve(async (req) => {
       if (draft.id) {
         const { data: existingStudent, error: existingStudentError } = await supabase
           .from("students")
-          .select("id, user_id")
+          .select("id, user_id, phone")
           .eq("id", draft.id)
           .eq("organization_id", orgId)
           .single();
         if (existingStudentError || !existingStudent) throw existingStudentError || new Error("Student profile not found");
         if (existingStudent.user_id && existingStudent.user_id !== user_id) {
           return json({ success: false, error: "This student profile is linked to another account" });
+        }
+        // An unlinked profile can only be claimed by the phone written on it.
+        if (!existingStudent.user_id && normalizePhone(existingStudent.phone) !== cleanPhone) {
+          return json({ success: false, error: "This student profile is not on this phone number" });
         }
 
         const { error } = await supabase
