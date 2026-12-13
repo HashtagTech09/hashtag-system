@@ -1,5 +1,6 @@
 import { useEffect, useState, useCallback } from "react";
 import { supabase } from "@/integrations/supabase/client";
+import { fetchStudentData, saveCart, markCartConverted as markCartConvertedOnServer, type StudentData } from "@/lib/parentPortal";
 import { Card, CardContent } from "@/components/ui/card";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -50,6 +51,7 @@ interface StudentDashboardProps {
 
 export default function StudentDashboard({ student, user, onDone, simulatedToday: simulatedTodayProp }: StudentDashboardProps) {
   const [enrollments, setEnrollments] = useState<any[]>([]);
+  const [studentData, setStudentData] = useState<StudentData | null>(null);
   const [batches, setBatches] = useState<any[]>([]);
   const [studios, setStudios] = useState<any[]>([]);
   const [subPlans, setSubPlans] = useState<SubPlan[]>([]);
@@ -80,36 +82,32 @@ export default function StudentDashboard({ student, user, onDone, simulatedToday
   }, [student.id]);
 
   const fetchData = async () => {
-    const [enrollRes, batchRes, planRes, cycleRes, studioRes] = await Promise.all([
-      supabase.from("enrollments").select("*, batches(name, batch_code, studio_id, style_base), subscription_plans(name), start_cycle:plan_cycles!enrollments_start_cycle_id_fkey(name), end_cycle:plan_cycles!enrollments_end_cycle_id_fkey(name)").eq("student_id", student.id).eq("organization_id", 1).order("end_date", { ascending: false }),
+    // Catalogue tables stay public; this student's data comes from the parent-portal function.
+    const [familyData, batchRes, planRes, cycleRes, studioRes] = await Promise.all([
+      fetchStudentData(student.id).catch((error) => {
+        console.error("Could not load student data", error);
+        toast.error("Could not load this student's plans. Please verify your phone again.");
+        return null;
+      }),
       supabase.from("batches").select("*").eq("organization_id", 1).order("name"),
       supabase.from("subscription_plans").select("*").eq("organization_id", 1).eq("is_active", true).order("id"),
       supabase.from("plan_cycles").select("*").eq("organization_id", 1).order("start_date"),
       supabase.from("studios").select("id, name, location").eq("organization_id", 1).order("name"),
     ]);
-    setEnrollments(enrollRes.data || []);
+    setStudentData(familyData);
+    setEnrollments(familyData?.enrollments || []);
     setBatches(batchRes.data || []);
     setSubPlans(planRes.data || []);
     setPlanCycles(cycleRes.data || []);
     setStudios(studioRes.data || []);
     setLoading(false);
 
-    const { data: promotionRows } = await supabase
-      .from("student_promotions")
-      .select("id, student_id, style_base, to_level, target_batch_id, status")
-      .eq("student_id", student.id)
-      .in("status", ["approved", "pending"]);
-    setPromotionAccess(((promotionRows || []) as ApprovedPromotionLike[]).filter(p => p.status === "approved"));
-    setPendingPromotions((promotionRows || []).filter((p: any) => p.status === "pending"));
+    const promotionRows = familyData?.promotions || [];
+    setPromotionAccess((promotionRows as ApprovedPromotionLike[]).filter(p => p.status === "approved"));
+    setPendingPromotions(promotionRows.filter((p: any) => p.status === "pending"));
 
     // Check for abandoned cart
-    const { data: cartData } = await supabase
-      .from("abandoned_carts")
-      .select("*")
-      .eq("student_id", student.id)
-      .eq("status", "active")
-      .order("created_at", { ascending: false })
-      .limit(1);
+    const cartData = familyData?.active_cart ? [familyData.active_cart] : [];
 
     if (cartData && cartData.length > 0) {
       const cart = cartData[0];
@@ -127,20 +125,8 @@ export default function StudentDashboard({ student, user, onDone, simulatedToday
   const saveAbandonedCart = useCallback(async () => {
     if (selectedBatchIds.length === 0) return;
     try {
-      // Expire old active carts for this student
-      await supabase
-        .from("abandoned_carts")
-        .update({ status: "expired" })
-        .eq("student_id", student.id)
-        .eq("status", "active");
-
-      await supabase.from("abandoned_carts").insert({
-        student_id: student.id,
-        organization_id: 1,
-        batch_ids: selectedBatchIds.map(Number),
-        cart_type: mode === "add" ? "add" : "renew",
-        status: "active",
-      });
+      // The server expires old active carts for this student and saves this one.
+      await saveCart(student.id, selectedBatchIds.map(Number), mode === "add" ? "add" : "renew");
     } catch {
       // silent
     }
@@ -224,16 +210,8 @@ export default function StudentDashboard({ student, user, onDone, simulatedToday
         return;
       }
 
-      const { data, error } = await supabase
-        .from("drop_ins")
-        .select("*, payment:payments!drop_ins_payment_id_fkey(final_amount, gst), batch_sessions(session_date, style, start_time, end_time, batches(id, name, batch_code, style, style_base))")
-        .eq("student_id", student.id)
-        .eq("is_adjusted", false)
-        .eq("organization_id", 1)
-        .order("created_at", { ascending: false });
-
-      if (error) {
-        console.error("Could not load drop-in adjustment candidates", error);
+      const data = studentData?.drop_ins;
+      if (!data) {
         setEligibleDropIn(null);
         return;
       }
@@ -246,7 +224,7 @@ export default function StudentDashboard({ student, user, onDone, simulatedToday
     };
 
     checkEligibleDropIn();
-  }, [mode, student?.id, selectedBatchIds, batches, simulatedToday]);
+  }, [mode, student?.id, studentData, selectedBatchIds, batches, simulatedToday]);
 
   const hasExistingAccessToBatch = (batch: any) => {
     return enrollments.some((enrollment) => {
@@ -334,11 +312,7 @@ export default function StudentDashboard({ student, user, onDone, simulatedToday
 
   // Mark abandoned cart as converted
   const markCartConverted = async () => {
-    await supabase
-      .from("abandoned_carts")
-      .update({ status: "converted" })
-      .eq("student_id", student.id)
-      .eq("status", "active");
+    await markCartConvertedOnServer(student.id).catch(() => { /* not critical */ });
   };
 
   const goBackToView = async () => {
@@ -513,11 +487,7 @@ export default function StudentDashboard({ student, user, onDone, simulatedToday
   useEffect(() => {
     if (mode !== "add" || activeEnrollments.length === 0) return;
     const fetchCycles = async () => {
-      const { data } = await supabase
-        .from("enrollment_cycles")
-        .select("batch_id, cycle_id")
-        .eq("student_id", student.id)
-        .in("batch_id", existingBatchIds);
+      const { enrollment_cycles: data } = await fetchStudentData(student.id, existingBatchIds);
       const map: Record<number, number[]> = {};
       (data || []).forEach(row => {
         if (!map[row.batch_id]) map[row.batch_id] = [];

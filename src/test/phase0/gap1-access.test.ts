@@ -14,6 +14,7 @@ const OTHER_PHONE = "9000000001";
 
 const ANON_MIGRATION = "20261210091000_phase0_close_unused_anon_access.sql";
 const STAFF_MIGRATION = "20261210092000_phase0_staff_only_signed_in_access.sql";
+const REGISTER_MIGRATION = "20261214090000_phase0_close_register_anon_access.sql";
 const PHASE0_MIGRATIONS = ["20261210090000_phase0_otp_hash_and_payment_checks.sql", ANON_MIGRATION, STAFF_MIGRATION];
 
 function seed() {
@@ -83,7 +84,8 @@ describe("gap 1: who may act for a student (edge functions)", () => {
 
 describe("gap 1: database policies after the Phase 0 migrations (replayed from supabase/migrations)", () => {
   const before = loadPolicies({ exclude: PHASE0_MIGRATIONS });
-  const after = loadPolicies();
+  // State after the first three Phase 0 migrations; the fourth is covered in parent-portal.test.ts.
+  const after = loadPolicies({ exclude: [REGISTER_MIGRATION] });
 
   it("the replay sees the problem on main: anon reads OTPs, signed-in users write user_roles", () => {
     expect(allows(before, "anon", "whatsapp_otp", "select")).not.toHaveLength(0);

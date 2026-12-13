@@ -6,6 +6,7 @@ import { Label } from "@/components/ui/label";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { toast } from "sonner";
 import { supabase } from "@/integrations/supabase/client";
+import { signupFamily } from "@/lib/parentPortal";
 import type { Database, Json } from "@/integrations/supabase/types";
 import { Music, Sparkles } from "lucide-react";
 import SessionBrowser from "./SessionBrowser";
@@ -99,26 +100,14 @@ export default function DropInFlow() {
     if (!sName) { toast.error("Enter the student's name"); return; }
     setSubmitting(true);
     try {
-      const { data: existingUsers } = await supabase.from("users").select("*").eq("organization_id", 1).ilike("phone", `%${newPhone}`);
-      if (existingUsers && existingUsers.length > 0) {
-        const ownerUser = existingUsers[0];
-        const { data: existingStudents } = await supabase.from("students").select("*, users(*)").eq("user_id", ownerUser.id);
+      const result = await signupFamily({ owner_name: ownerName.trim(), student_name: sName, account_owner_type: accountOwnerType, phone: newPhone });
+      if (result.existing) {
         toast.info("Account already exists! Continuing with your profile.");
-        handleUserResolved(ownerUser, existingStudents || []);
+        handleUserResolved(result.user, result.students || []);
         return;
       }
-      const { data: newUser, error: userErr } = await supabase.from("users").insert({
-        organization_id: 1,
-        name: ownerName.trim(),
-        phone: newPhone,
-        account_owner_type: accountOwnerType,
-        account_setup_completed: true,
-        account_setup_completed_at: new Date().toISOString(),
-      }).select().single();
-      if (userErr) throw userErr;
-      const { data: newStudent, error: studErr } = await supabase.from("students").insert({ organization_id: 1, name: sName, user_id: newUser.id }).select("*, users(*)").single();
-      if (studErr) throw studErr;
-      setUser(newUser);
+      const newStudent = result.students[0];
+      setUser(result.user);
       setStudents([newStudent]);
       setStudent(newStudent);
       setStep("confirm");

@@ -4,7 +4,7 @@ import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { toast } from "sonner";
-import { supabase } from "@/integrations/supabase/client";
+import { addStudentToAccount, signupFamily } from "@/lib/parentPortal";
 import type { Database } from "@/integrations/supabase/types";
 import PhoneEntry from "./PhoneEntry";
 import UserHub from "./UserHub";
@@ -66,26 +66,14 @@ export default function AccountFlow() {
     if (!sName) { toast.error("Enter the student's name"); return; }
     setSubmitting(true);
     try {
-      const { data: newUser, error: userErr } = await supabase
-        .from("users")
-        .insert({
-          organization_id: 1,
-          name: ownerName.trim(),
-          phone: newPhone,
-          account_owner_type: accountOwnerType,
-          account_setup_completed: true,
-          account_setup_completed_at: new Date().toISOString(),
-        })
-        .select()
-        .single();
-      if (userErr) throw userErr;
-      const { data: newStudent, error: studErr } = await supabase
-        .from("students")
-        .insert({ organization_id: 1, name: sName, user_id: newUser.id })
-        .select("*, users(*)")
-        .single();
-      if (studErr) throw studErr;
-      setUser(newUser);
+      const result = await signupFamily({ owner_name: ownerName.trim(), student_name: sName, account_owner_type: accountOwnerType, phone: newPhone });
+      if (result.existing) {
+        toast.info("Account already exists! Continuing with your profile.");
+        handleUserResolved(result.user, result.students || []);
+        return;
+      }
+      const newStudent = result.students[0];
+      setUser(result.user);
       setStudents([newStudent]);
       setActiveStudent(newStudent);
       setStep("dashboard");
@@ -119,18 +107,7 @@ export default function AccountFlow() {
 
     setAddingStudentSubmit(true);
     try {
-      const { data: created, error } = await supabase
-        .from("students")
-        .insert({
-          organization_id: user.organization_id || 1,
-          user_id: user.id,
-          name,
-          phone: user.phone,
-          email: user.email,
-        })
-        .select("*, users(*)")
-        .single();
-      if (error) throw error;
+      const { student: created } = await addStudentToAccount({ name, user_id: user.id, copy_contact: true, phone: user.phone });
 
       setStudents((current) => current.some((student) => student.id === created.id) ? current : [...current, created]);
       setActiveStudent(created);
