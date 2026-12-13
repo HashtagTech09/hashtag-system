@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react";
 import { supabase } from "@/integrations/supabase/client";
+import { fetchBatchStats } from "@/lib/parentPortal";
 import { Card, CardContent } from "@/components/ui/card";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -35,25 +36,17 @@ export default function BatchSelection({ selectedStyle, studioId, selectedLevel,
       const batchList = batchData || [];
       setBatches(batchList);
 
-      const instrIds = [...new Set(batchList.map(b => b.instructor_id).filter(Boolean))];
-      if (instrIds.length > 0) {
-        const { data: users } = await supabase.from("users").select("id, name").in("id", instrIds);
-        const map: Record<number, string> = {};
-        (users || []).forEach(u => { map[u.id] = u.name; });
-        setInstructors(map);
-      }
-
-      const todayStr = new Date().toISOString().split("T")[0];
+      // Instructor names and live head counts come from the parent-portal function:
+      // the browser can no longer read users or enrollments with the anon key.
       const batchIds = batchList.map(b => b.id);
       if (batchIds.length > 0) {
-        const { data: enrollData } = await supabase
-          .from("enrollments")
-          .select("batch_id")
-          .in("batch_id", batchIds)
-          .gte("end_date", todayStr);
-        const counts: Record<number, number> = {};
-        (enrollData || []).forEach(e => { counts[e.batch_id] = (counts[e.batch_id] || 0) + 1; });
-        setEnrollCounts(counts);
+        try {
+          const stats = await fetchBatchStats(batchIds);
+          setInstructors(stats.instructors || {});
+          setEnrollCounts(stats.enroll_counts || {});
+        } catch (error) {
+          console.error("Could not load batch stats", error);
+        }
       }
 
       setLoading(false);

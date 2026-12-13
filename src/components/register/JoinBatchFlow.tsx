@@ -26,6 +26,7 @@ import FeeBreakdownDisplay from "./FeeBreakdown";
 import { useSimulatedToday } from "@/contexts/TestDateContext";
 import type { ReceiptData } from "@/lib/receiptTemplate";
 import { fetchConfirmedReceiptData } from "@/lib/receiptData";
+import { fetchStudentData, signupFamily, type StudentData } from "@/lib/parentPortal";
 import { needsAccountSetup, type AccountOwnerType } from "@/lib/accountOwner";
 import { getLockedBatchNames, type ApprovedPromotionLike } from "@/lib/promotionUtils";
 import { buildDropInAdjustmentPayload, findEligibleDropInForRegistration, getDropInAdjustmentAmount, type DropInLike } from "@/lib/dropInAdjustment";
@@ -65,6 +66,18 @@ export default function JoinBatchFlow() {
   const [approvedPromotions, setApprovedPromotions] = useState<ApprovedPromotionLike[]>([]);
   const [eligibleDropIn, setEligibleDropIn] = useState<DropInLike | null>(null);
   const simulatedToday = useSimulatedToday();
+  // Family data for the chosen student, from the parent-portal function (no anon table reads).
+  const [studentData, setStudentData] = useState<StudentData | null>(null);
+
+  useEffect(() => {
+    setStudentData(null);
+    if (!student?.id) return;
+    let cancelled = false;
+    fetchStudentData(student.id)
+      .then((data) => { if (!cancelled) setStudentData(data); })
+      .catch((error) => console.error("Could not load student data", error));
+    return () => { cancelled = true; };
+  }, [student?.id]);
 
   useEffect(() => {
     supabase.from("batches").select("*").eq("organization_id", 1).then(({ data }) => setAllBatches(data || []));
@@ -111,43 +124,30 @@ export default function JoinBatchFlow() {
         return;
       }
 
-      const { data, error } = await supabase
-        .from("drop_ins")
-        .select("*, payment:payments!drop_ins_payment_id_fkey(final_amount, gst), batch_sessions(session_date, style, start_time, end_time, batches(id, name, batch_code, style, style_base))")
-        .eq("student_id", student.id)
-        .eq("is_adjusted", false)
-        .eq("organization_id", 1)
-        .order("created_at", { ascending: false });
-
-      if (error) {
-        console.error("Could not load drop-in adjustment candidates", error);
+      if (!studentData) {
         setEligibleDropIn(null);
         return;
       }
 
       setEligibleDropIn(findEligibleDropInForRegistration(
-        (data || []) as DropInLike[],
+        (studentData.drop_ins || []) as DropInLike[],
         selectedBatches,
         simulatedToday,
       ));
     };
 
     checkEligibleDropIn();
-  }, [student?.id, selectedBatchIds, allBatches, simulatedToday]);
+  }, [student?.id, studentData, selectedBatchIds, allBatches, simulatedToday]);
 
   useEffect(() => {
     const detectStatus = async () => {
-      if (!student) {
+      if (!student || !studentData) {
         setDetectedStatus("NEW");
         setLatestEndDate(null);
         setPreviousBatchIds([]);
         return;
       }
-      const { data: enrollments } = await supabase
-        .from("enrollments")
-        .select("end_date, batch_id")
-        .eq("student_id", student.id)
-        .order("end_date", { ascending: false });
+      const enrollments = studentData.enrollments.map((e: any) => ({ end_date: e.end_date, batch_id: e.batch_id }));
       const result = detectStudentStatus(enrollments || [], planCycles, simulatedToday);
       setDetectedStatus(result.status);
       setLatestEndDate(result.latestEndDate);
@@ -161,20 +161,15 @@ export default function JoinBatchFlow() {
       );
     };
     detectStatus();
-  }, [student, planCycles, simulatedToday]);
+  }, [student, studentData, planCycles, simulatedToday]);
 
   useEffect(() => {
-    if (!student) {
+    if (!student || !studentData) {
       setApprovedPromotions([]);
       return;
     }
-    supabase
-      .from("student_promotions")
-      .select("student_id, style_base, to_level, target_batch_id, status")
-      .eq("student_id", student.id)
-      .eq("status", "approved")
-      .then(({ data }) => setApprovedPromotions((data || []) as ApprovedPromotionLike[]));
-  }, [student]);
+    setApprovedPromotions(studentData.promotions.filter(p => p.status === "approved") as ApprovedPromotionLike[]);
+  }, [student, studentData]);
 
   const breakdown = selectedBatchIds.length > 0 && assignment ? computeFeeBreakdown({
     batchCount: selectedBatchIds.length,
@@ -225,27 +220,15 @@ export default function JoinBatchFlow() {
     if (!sName) { toast.error("Enter the student's name"); return; }
     setSubmitting(true);
     try {
-      // Re-check in case the user signed up in another tab
-      const { data: existingUsers } = await supabase.from("users").select("*").eq("organization_id", 1).ilike("phone", `%${newPhone}`);
-      if (existingUsers && existingUsers.length > 0) {
-        const ownerUser = existingUsers[0];
-        const { data: existingStudents } = await supabase.from("students").select("*, users(*)").eq("user_id", ownerUser.id);
+      // The server re-checks the verified phone, in case the family signed up in another tab.
+      const result = await signupFamily({ owner_name: ownerName.trim(), student_name: sName, account_owner_type: accountOwnerType, phone: newPhone });
+      if (result.existing) {
         toast.info("Account already exists! Continuing with your profile.");
-        handleUserResolved(ownerUser, existingStudents || []);
+        handleUserResolved(result.user, result.students || []);
         return;
       }
-      const { data: newUser, error: userErr } = await supabase.from("users").insert({
-        organization_id: 1,
-        name: ownerName.trim(),
-        phone: newPhone,
-        account_owner_type: accountOwnerType,
-        account_setup_completed: true,
-        account_setup_completed_at: new Date().toISOString(),
-      }).select().single();
-      if (userErr) throw userErr;
-      const { data: newStudent, error: studErr } = await supabase.from("students").insert({ organization_id: 1, name: sName, user_id: newUser.id }).select("*, users(*)").single();
-      if (studErr) throw studErr;
-      setUser(newUser);
+      const newStudent = result.students[0];
+      setUser(result.user);
       setStudents([newStudent]);
       setStudent(newStudent);
       setStep("pay");

@@ -101,6 +101,7 @@ class Query implements PromiseLike<any> {
   neq(col: string, value: any) { this.filters.push((r) => r[col] !== value); return this; }
   in(col: string, values: any[]) { this.filters.push((r) => values.map(String).includes(String(r[col]))); return this; }
   lt(col: string, value: any) { this.filters.push((r) => r[col] != null && r[col] < value); return this; }
+  gte(col: string, value: any) { this.filters.push((r) => r[col] != null && r[col] >= value); return this; }
   gt(col: string, value: any) { this.filters.push((r) => r[col] != null && r[col] > value); return this; }
   ilike(col: string, pattern: string) {
     const suffix = pattern.replace(/^%/, "");

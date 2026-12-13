@@ -3,7 +3,7 @@ import { Card, CardContent } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
-import { supabase } from "@/integrations/supabase/client";
+import { addStudentToAccount } from "@/lib/parentPortal";
 import { toast } from "sonner";
 import { Plus, User as UserIcon, Check, ArrowLeft } from "lucide-react";
 
@@ -42,17 +42,8 @@ export default function UserHub({
     }
     setSubmitting(true);
     try {
-      const { data: created, error } = await supabase
-        .from("students")
-        .insert({
-          organization_id: 1,
-          user_id: user.id,
-          name,
-          // student-specific phone left blank; falls back to user.phone via studentUtils
-        })
-        .select("*, users(*)")
-        .single();
-      if (error) throw error;
+      // Student-specific phone left blank; falls back to user.phone via studentUtils.
+      const { student: created } = await addStudentToAccount({ name, user_id: user.id, phone: user.phone });
       toast.success(`${name} added to your account`);
       onPickStudent(created);
     } catch (e: any) {
